@@ -40,6 +40,7 @@ export const AGENT_CHANGE_TYPES_V2 = [
   'tool_called',
 ] as const;
 export const AGENT_LIVE_CHANGE_TYPES_V2 = [
+  'text_delta',
   'reasoning_delta',
   'tool_progress',
   'tool_call_streaming_delta',
@@ -264,6 +265,10 @@ export function parseAgentEventEnvelopeV2(value: unknown, expectedSessionId?: st
       case 'error':
         validateError(payload);
         break;
+      case 'text_delta':
+        // Accepted text_delta keeps its inherited, application-validated payload.
+        if (envelope.kind === 'live') validateLiveText(payload);
+        break;
       case 'message':
         validateMessage(payload);
         break;
@@ -326,6 +331,14 @@ function validateToolCall(payload: Record<string, unknown>): void {
   if ('isError' in tool && typeof tool.isError !== 'boolean') invalid();
   if ('display' in tool) validateJson(tool.display);
   if ('content' in tool && !Array.isArray(tool.content)) invalid();
+}
+
+function validateLiveText(payload: Record<string, unknown>): void {
+  exact(payload, ['turnId', 'delta'], ['messageId', 'modelStep']);
+  id(payload.turnId);
+  string(payload.delta);
+  if ('messageId' in payload) id(payload.messageId);
+  if ('modelStep' in payload) ordinal(payload.modelStep);
 }
 
 function validateError(payload: Record<string, unknown>): void {
