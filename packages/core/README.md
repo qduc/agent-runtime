@@ -185,6 +185,15 @@ before continuing. Every auxiliary retry stays within a 90 s recovery clock from
 first failure: a retry whose delay (an upstream `Retry-After` included) would end
 past it is not waited for.
 
+0.3.0-alpha.5 retries a stream cut after it showed only progress: reasoning deltas or
+the fragments of a tool call that never completed. Those attempts used to count as
+committed output, so recovery stopped with `committed_output` and the turn failed,
+although nothing had entered history; an attempt that showed text was withdrawn and
+retried. Any attempt without an admitted item is now withdrawable. An admitted item,
+such as a completed tool call, still makes the attempt final, so a retry never runs a
+tool twice. A withdrawal with no partial text publishes no `withdrawn` text delta,
+because there is no draft to settle.
+
 ## Distribution and verification
 
 Prereleases go to npm under the `next` dist-tag, so `npm install @qduc/agent-core`
