@@ -177,7 +177,9 @@ export class TurnModel<AppCtx = unknown> {
     this.#withdrawable = undefined;
     history.splice(withdrawn.start, withdrawn.count);
     this.#hasOutput = withdrawn.hadOutput;
-    await this.events.publish({ type: 'text_delta', delta: '', modelStep: withdrawn.modelStep, withdrawn: true });
+    // Only a partial text item has a draft to settle; progress-only attempts have none.
+    if (withdrawn.count > 0)
+      await this.events.publish({ type: 'text_delta', delta: '', modelStep: withdrawn.modelStep, withdrawn: true });
   }
 
   /** A retry the user is told about; live only. */
@@ -347,7 +349,10 @@ export class TurnModel<AppCtx = unknown> {
     this.#requestHasOutput = false;
     this.#withdrawable = undefined;
     const hadOutput = this.#hasOutput;
-    let textOnly = true;
+    // An admitted item (a completed tool call, reasoning or provider item) has its own
+    // durable receipt and may have dispatched work, so an attempt that produced one is
+    // never rolled back. Streamed text, reasoning deltas and tool-argument progress are not items.
+    let sawItem = false;
     const calls: RootCall[] = [];
     const items: Item[] = [];
     let text = '';
@@ -396,7 +401,6 @@ export class TurnModel<AppCtx = unknown> {
             break;
           case 'tool_call_streaming_delta':
             hasToolOutput = true;
-            textOnly = false;
             await this.events.publish({ ...event, turnId: this.spec.turnId, modelStep });
             // Progress already shown to the caller is physical output evidence,
             // even though it is not a completed/admitted tool or history item.
@@ -404,7 +408,7 @@ export class TurnModel<AppCtx = unknown> {
             this.#requestHasOutput = true;
             break;
           case 'item': {
-            textOnly = false;
+            sawItem = true;
             if (event.item.type === 'tool_call') hasToolOutput = true;
             const call = event.item.type === 'tool_call' ? this.tools.root(event.item, modelStep) : undefined;
             await this.events.publish({
@@ -484,8 +488,12 @@ export class TurnModel<AppCtx = unknown> {
           id: `${this.spec.turnId}-model-${modelStep}-partial` as ItemId,
           content: [{ type: 'text', text }],
         });
-      // Every retained item/delta already has its own durable Session receipt.
-      if (outcome !== 'completed' && textOnly && !interrupted && items.length > 0)
+      // Every retained item/delta already has its own durable Session receipt. Without an
+      // admitted item, `items` holds at most this attempt's partial text. An attempt whose
+      // only output was reasoning deltas or unfinished tool arguments has nothing in history
+      // but did show progress; it is withdrawable too (count 0), so a cut stream retries it
+      // instead of ending the turn as committed output.
+      if (outcome !== 'completed' && !sawItem && !interrupted && (items.length > 0 || this.#requestHasOutput))
         this.#withdrawable = { modelStep, start: history.length, count: items.length, hadOutput };
       history.push(...items);
       await this.budget.record({
