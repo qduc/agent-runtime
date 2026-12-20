@@ -47,6 +47,8 @@ import type {
 
 /** Replay metadata is promoted only with an accepted history replacement. */
 export type TurnCompactionState = {
+  /** Last completed main request on this history. Discard on replacement or rollover. */
+  readonly lastInput?: { readonly provider: string; readonly model: string; readonly tokens: number };
   readonly rearmAtEstimatedTokens?: number;
   readonly rearmAtRenderedTokens?: number;
   readonly checkpointReceipts?: readonly string[];

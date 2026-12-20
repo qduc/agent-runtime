@@ -80,6 +80,8 @@ export type DirectCompactionInput = DirectCompactionHooks & {
   /** Host-recorded receipt previews from the last accepted local checkpoint. */
   readonly checkpointReceipts?: readonly string[];
   readonly manual?: boolean;
+  /** A rejected main request cannot be retried unchanged or used as a live summary prefix. */
+  readonly providerOverflow?: boolean;
   /** A provider-native compaction checkpoint, which local compaction cannot summarize. */
   readonly isProviderCheckpoint?: (item: ProviderOpaqueItem) => boolean;
   readonly text?: TurnText;
@@ -180,8 +182,13 @@ export async function compactDirectHistory(input: DirectCompactionInput): Promis
           policy.softTrigger ?? Infinity,
           Math.floor(input.assumedContextWindow * input.settings.compactThreshold),
         );
-  const measured = Math.max(estimate.renderedInputTokens, input.lastCompletedInputTokens ?? 0);
-  if (!input.manual && softTrigger !== undefined && measured < softTrigger) return { kind: 'not_needed', estimate };
+  // Output and growth headroom are already reserved by the policy. An approximate history size
+  // must not override a real measurement for routine maintenance. Zero can mean missing usage.
+  const measured = maintenanceTokens(input.lastCompletedInputTokens, estimate);
+  const needsRoom = input.providerOverflow ||
+    (policy.hardInputLimit !== undefined && estimate.renderedInputTokens > policy.hardInputLimit);
+  if (!input.manual && !needsRoom && softTrigger !== undefined && measured < softTrigger)
+    return { kind: 'not_needed', estimate };
   const hold = input.blockedRearmAtEstimatedTokens;
   const checkpointHold =
     input.rearmAtEstimatedTokens !== undefined &&
@@ -189,6 +196,7 @@ export async function compactDirectHistory(input: DirectCompactionInput): Promis
     (softTrigger === undefined || estimate.renderedInputTokens < softTrigger);
   if (
     !input.manual &&
+    !needsRoom &&
     ((input.rearmAtRenderedTokens !== undefined && estimate.renderedInputTokens < input.rearmAtRenderedTokens) ||
       (hold !== undefined ? measured < hold : checkpointHold))
   )
@@ -248,6 +256,13 @@ export async function compactDirectHistory(input: DirectCompactionInput): Promis
     checkpointReceipts: operation.checkpointReceipts,
     disableChaining: true,
   };
+}
+
+/** Keep the trigger and post-failure hold in the same units. Zero often means usage was absent. */
+export function maintenanceTokens(reported: number | undefined, estimate: DirectContextEstimate): number {
+  return reported !== undefined && Number.isSafeInteger(reported) && reported > 0
+    ? reported
+    : estimate.renderedInputTokens;
 }
 
 /** Hard admission is independent of automatic compaction being enabled or eligible.
@@ -352,6 +367,7 @@ async function compactLocally(
     input.onSummaryUsage?.(record, ordinal);
   };
   if (
+    !input.providerOverflow &&
     Number.isFinite(summaryInputLimit) &&
     estimateDirectContext(liveRequest, input.contextWindow, input.estimator).renderedInputTokens <= summaryInputLimit
   ) {

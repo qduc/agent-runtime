@@ -63,8 +63,9 @@ export class TurnModel<AppCtx = unknown> {
   /** Retry only a model request, from accepted history and after all tools settle. */
   async run(history: Item[]): Promise<RootCall[]> {
     let retry: Retry | undefined;
+    let repairedOverflow = false;
     while (true) {
-      const prepared = await this.#prepare(history, retry);
+      const prepared = await this.#prepare(history, retry, repairedOverflow);
       try {
         const response = await this.#stream(prepared.request, history, prepared.modelStep);
         // A terminal checkpoint is distinct from accepted deltas/items/usage.
@@ -94,11 +95,27 @@ export class TurnModel<AppCtx = unknown> {
         if (error instanceof SteeringInterrupt) {
           // A recovery dispatch has already spent its reservation. The steered
           // continuation needs its own physical claim, not a reused ticket.
-          if (retry && !this.#recovery.budget.claimPhysicalAttempt())
+          if ((retry || repairedOverflow) && !this.#recovery.budget.claimPhysicalAttempt())
             throw new Error('Recovery budget exhausted before steered continuation.');
           continue;
         }
         const pairs = hasCompleteDirectToolPairs(history);
+        // A pre-output rejection has no work to withdraw. Rebuild from full accepted history
+        // (the rejected request may have been a continuity delta), never re-run tools.
+        if (
+          !repairedOverflow && !this.#requestHasOutput && pairs && this.deps.compaction?.settings.enabled &&
+          toModelError(error).kind === 'context_overflow'
+        ) {
+          const budget = this.#recovery.budget;
+          budget.noteRetryableFailure();
+          if (!budget.describeAdmission({ automaticReplayRequired: true }).admitted) throw error;
+          const full = await this.#request(history, this.#step + 1);
+          const result = await this.#compaction.compact(full.request, history, 'overflow');
+          if (result.kind !== 'compacted' || !budget.claimAutomaticReplay() || !budget.claimPhysicalAttempt()) throw error;
+          repairedOverflow = true;
+          retry = undefined;
+          continue;
+        }
         const decision = this.#recovery?.recover({
           failure: recoveryFailure(error),
           cancelled: false,
@@ -140,7 +157,7 @@ export class TurnModel<AppCtx = unknown> {
     while (true) {
       try {
         const surface = await this.#request(history, this.#step + 1);
-        const result = await this.#compaction.compact(surface.request, history, true);
+        const result = await this.#compaction.compact(surface.request, history, 'manual');
         if (result.kind === 'compacted')
           return {
             kind: 'compacted',
@@ -207,12 +224,13 @@ export class TurnModel<AppCtx = unknown> {
   async #prepare(
     history: Item[],
     retry?: Retry,
+    repairedOverflow = false,
   ): Promise<{ request: ModelRequest; modelStep: number; ticket?: number }> {
     await this.#steering(history);
-    const reminded = !retry && (await this.#compaction.milestones(history));
+    const reminded = !retry && !repairedOverflow && (await this.#compaction.milestones(history));
     const preflight = await this.#request(history, this.#step + 1);
     // A reserved recovery dispatch belongs to the main request, never a summary.
-    if (!retry && !(reminded && this.#compaction.canDefer(preflight.request)))
+    if (!retry && !repairedOverflow && !(reminded && this.#compaction.canDefer(preflight.request)))
       await this.#compaction.compact(preflight.request, history);
     const action = await this.budget.beforeRequest(history);
     if (action === 'stop') throw new NativeBudgetExhausted('Run budget check-in stopped the run');
@@ -234,7 +252,7 @@ export class TurnModel<AppCtx = unknown> {
       : undefined;
     request = prepared?.request ?? selfContained(request);
     if (retry?.disableChaining) request = selfContained(request);
-    request = this.#withRecovery(request, retry?.dispatchClaimed);
+    request = this.#withRecovery(request, retry?.dispatchClaimed || repairedOverflow);
     this.tools.bindRequest(request, surface.tools);
     this.budget.dispatched(action === 'wrap_up');
     ++this.#mainRequests;
@@ -334,15 +352,18 @@ export class TurnModel<AppCtx = unknown> {
     // Keep live-prefix schemas for caching and chunk summaries tool-free. Host
     // preparation may add session tools; auxiliary work must retain its own
     // tool surface and selection policy rather than acquiring new capabilities.
-    const prepared = this.#withRecovery(
-      selfContained({
-        ...(surface?.request ?? canonical),
-        tools: canonical.tools,
-        ...(canonical.toolChoice ? { toolChoice: canonical.toolChoice } : {}),
-      }),
-    );
+    const prepared = selfContained({
+      ...(surface?.request ?? canonical),
+      tools: canonical.tools,
+      ...(canonical.toolChoice ? { toolChoice: canonical.toolChoice } : {}),
+    });
     this.#admit(prepared);
-    return { request: prepared, modelStep };
+    // During overflow repair each summary dispatch has its own physical cost. Never borrow
+    // the subsequent main request's reservation or bypass the host's recovery clock.
+    const recovering = this.#recovery.budget.startedAt !== undefined;
+    if (recovering && !this.#recovery.budget.claimPhysicalAttempt())
+      throw new Error('Recovery budget exhausted before context compaction');
+    return { request: this.#withRecovery(prepared, recovering), modelStep };
   }
 
   async #stream(request: ModelRequest, history: Item[], modelStep: number): Promise<{ calls: RootCall[]; done: Done }> {

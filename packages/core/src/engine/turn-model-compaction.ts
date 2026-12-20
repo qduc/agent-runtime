@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { Item, ItemId, Model, ModelError, ModelEvent, ModelRequest, Usage } from '../model/index.js';
 import type { DirectCompactionResult, DirectCompactionRequest } from './recovery-compaction.js';
-import { compactDirectHistory } from './recovery-compaction.js';
+import { compactDirectHistory, maintenanceTokens } from './recovery-compaction.js';
+import { resolveModelContextPolicy } from './agent-runtime/model-context-policy.js';
 import { estimateDirectContext } from './context-estimate.js';
 import type { TurnCompactionEvent, TurnDeps, TurnSpec } from './types.js';
 import { NativeBudgetExhausted, serviceTierForRequest, type TurnBudgetControl } from './turn-budget.js';
@@ -46,6 +47,9 @@ export class TurnCompaction<AppCtx = unknown> {
     readonly acceptedReplacement: () => void,
   ) {
     this.#state = spec.compactionState;
+    const last = this.#state?.lastInput;
+    if (last && last.provider === spec.model.provider && last.model === spec.model.model && last.tokens > 0)
+      this.#lastInputTokens = last.tokens;
   }
 
   /** Admit each host context-milestone reminder as a notice item before the request. */
@@ -66,14 +70,17 @@ export class TurnCompaction<AppCtx = unknown> {
     history.push(item);
   }
 
-  /** A reminder defers compaction while the measured request still fits the catalog window. */
+  /** A reminder must never defer repair of a request hard admission would refuse. */
   canDefer(request: ModelRequest): boolean {
-    const contextWindow = this.deps.models.resolve(request.model).catalogContextWindow;
-    if (contextWindow === undefined) return false;
+    const contextWindow = this.deps.compaction?.contextWindow ?? this.deps.models.resolve(request.model).catalogContextWindow;
+    const { hardInputLimit } = resolveModelContextPolicy({
+      contextWindow,
+      maxOutputTokens: request.maxOutputTokens,
+      inputLimit: this.deps.compaction?.maxRequestInputTokens,
+    });
+    if (hardInputLimit === undefined) return false;
     const estimate = estimateDirectContext(request, contextWindow, this.deps.compaction?.estimator);
-    return (
-      estimate.hardFitTokens + Math.max(0, (this.#lastInputTokens ?? 0) - estimate.renderedInputTokens) <= contextWindow
-    );
+    return Math.max(estimate.renderedInputTokens, this.#lastInputTokens ?? 0) <= hardInputLimit;
   }
 
   /** The turn ended: hand its last completed input tokens to the next turn's reminders. */
@@ -85,8 +92,13 @@ export class TurnCompaction<AppCtx = unknown> {
     this.#lastInputTokens = inputTokens;
   }
 
-  async compact(request: ModelRequest, history: Item[], manual = false): Promise<CompactionAttemptResult> {
+  async compact(
+    request: ModelRequest,
+    history: Item[],
+    mode: 'automatic' | 'manual' | 'overflow' = 'automatic',
+  ): Promise<CompactionAttemptResult> {
     if (!this.deps.compaction) return { kind: 'unavailable' };
+    const manual = mode === 'manual';
     const sourceLength = history.length;
     let attempt: { compactionId: string; started: number; accepted: boolean } | undefined;
     let outcomeChosen = false;
@@ -138,6 +150,7 @@ export class TurnCompaction<AppCtx = unknown> {
           ? { blockedRearmAtEstimatedTokens: this.deps.compactionHold.rearmAt }
           : {}),
         ...(manual ? { manual: true } : {}),
+        ...(mode === 'overflow' ? { providerOverflow: true } : {}),
         ...(this.deps.isProviderCheckpoint ? { isProviderCheckpoint: this.deps.isProviderCheckpoint } : {}),
         ...(this.deps.text ? { text: this.deps.text } : {}),
         onStarted: async (evidence) => {
@@ -244,8 +257,9 @@ export class TurnCompaction<AppCtx = unknown> {
       if (this.deps.compactionHold) {
         const contextWindow = this.deps.compaction.contextWindow ?? model.catalogContextWindow;
         const ceiling = this.deps.compaction.maxRequestInputTokens ?? contextWindow ?? 64_000;
+        const estimate = estimateDirectContext(request, contextWindow, this.deps.compaction.estimator);
         this.deps.compactionHold.rearmAt =
-          estimateDirectContext(request, contextWindow, this.deps.compaction?.estimator).renderedInputTokens + Math.max(1_000, Math.ceil(ceiling * 0.1));
+          maintenanceTokens(this.#lastInputTokens, estimate) + Math.max(1_000, Math.ceil(ceiling * 0.1));
       }
       this.deps.warn?.('Automatic local context compaction failed; continuing with uncompacted history', {
         provider: request.model.provider,
