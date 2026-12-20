@@ -83,6 +83,15 @@ arguments in its tool receipt line.
 
 ### Context window: capacity versus the host's assumption
 
+Automatic maintenance compares the last completed main request's positive input usage
+with the soft trigger, falling back to the rendered estimate only without a measurement.
+Hosts can carry that measurement across turns in `TurnSpec.compactionState.lastInput`
+for the same provider/model and history; clear it after replacement or rotation. The full
+estimate still guards hard admission (new inputs and parallel tool batches can grow without
+a per-round bound). A provider context overflow before output can force one automatic
+compaction and a budgeted retry from accepted history. Local recovery summarizes cold
+chunks, not the rejected live prefix. Disabled compaction never repairs automatically.
+
 Real capacity comes from `TurnDeps.compaction.contextWindow` or, failing that,
 `Model.catalogContextWindow`; when known, it sizes the compaction trigger, the
 hard input limit and request admission. `Model.contextWindow` is required and
