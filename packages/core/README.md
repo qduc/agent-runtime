@@ -203,10 +203,15 @@ such as a completed tool call, still makes the attempt final, so a retry never r
 tool twice. A withdrawal with no partial text publishes no `withdrawn` text delta,
 because there is no draft to settle.
 
+0.3.0-alpha.6 uses provider-reported input for routine compaction and adds
+`TurnSpec.compactionState.lastInput` for hosts that retain the measurement across
+turns. Estimated input still protects hard limits. A provider context overflow
+before output can trigger one compaction and retry without repeating tools.
+
 ## Distribution and verification
 
 Prereleases go to npm under the `next` dist-tag, so `npm install @qduc/agent-core`
-without a version or tag installs nothing until a stable release exists; consumers
+without a version or tag may install an older prerelease from `latest`; consumers
 pin an exact prerelease version. `0.1.0` was used by an earlier, unpublished
 snapshot and cannot be republished. `pnpm --filter @qduc/agent-core build` emits
 JavaScript and declarations to `dist/`.
