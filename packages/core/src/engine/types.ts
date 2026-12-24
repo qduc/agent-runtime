@@ -36,7 +36,6 @@ import type {
   DirectCompactionHooks,
 } from './recovery-compaction.js';
 import type { TurnText } from './host-text.js';
-import type { DirectContextEstimate } from './context-estimate.js';
 import type {
   ModelRequestCost,
   RunBudget,
@@ -49,8 +48,6 @@ import type {
 export type TurnCompactionState = {
   /** Last completed main request on this history. Discard on replacement or rollover. */
   readonly lastInput?: { readonly provider: string; readonly model: string; readonly tokens: number };
-  readonly rearmAtEstimatedTokens?: number;
-  readonly rearmAtRenderedTokens?: number;
   readonly checkpointReceipts?: readonly string[];
 };
 export type BudgetDecision =
@@ -95,8 +92,8 @@ export type TurnSpec = {
   readonly limits?: { readonly maxModelCalls: number; readonly maxToolCalls: number };
 };
 export type DirectManualCompactionOutcome =
-  /** Estimated rendered input tokens before and after, from the compaction estimator. */
-  | { readonly kind: 'compacted'; readonly tokensBefore: number; readonly tokensAfter: number }
+  /** Provider-reported input of the last request before compaction. The next response measures the result. */
+  | { readonly kind: 'compacted'; readonly tokensBefore?: number }
   | { readonly kind: 'blocked'; readonly reason: string };
 export type TurnResult =
   | { readonly kind: 'completed'; readonly notice?: string; readonly compaction?: DirectManualCompactionOutcome }
@@ -157,7 +154,7 @@ export type TurnDeps<AppCtx = unknown> = {
     observe(lastInputTokens: number | undefined): readonly string[];
     settle(lastInputTokens: number | undefined): void;
   };
-  /** Session-wide hold after a blocked or failed automatic compaction, across turns. */
+  /** Session-wide hold on automatic compaction, in provider-reported input tokens, across turns. */
   readonly compactionHold?: { rearmAt?: number };
   /** The application log, for the warnings a turn writes (compaction blocked or failed). */
   readonly warn?: (message: string, fields: Readonly<Record<string, unknown>>) => void;
@@ -195,7 +192,6 @@ export type TurnCompactionEvent =
       readonly type: 'compaction_completed';
       readonly compactionId: string;
       readonly strategy: 'native' | 'local';
-      readonly after: DirectContextEstimate;
       readonly durationMs: number;
       readonly requests: readonly DirectCompactionRequest[];
     }
@@ -232,8 +228,6 @@ export type TurnEvent =
       readonly history: readonly Item[];
       readonly reason: 'compaction';
       readonly compactionId?: string;
-      readonly rearmAtEstimatedTokens?: number;
-      readonly rearmAtRenderedTokens?: number;
       readonly checkpointReceipts?: readonly string[];
     }
   | {

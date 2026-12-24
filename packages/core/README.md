@@ -55,7 +55,7 @@ record; the turn engine forwards the event to the host unchanged as a live-only
 | `takeSteering` and `handle.steer()` | Admit new user items at the next request boundary; do not interrupt a response in flight. |
 | `interaction_required` and `handle.answer()` | Approval or question waits for the matching answer. An unanswered request waits until cancellation; hosts own timeout policy. |
 | `normalStop` | After a model response without tool calls, stop or continue with a reminder. A stop with a host-defined `terminalCause` string ends the turn `interrupted` with that cause. |
-| `text` | Host wording (`TurnText`): notice items (`notice(text, source)`), the exhausted-retries notice, compaction hard-fit and no-cold-turn messages, request-input-limit refusals. Each hook falls back to `defaultTurnText`. |
+| `text` | Host wording (`TurnText`): notice items (`notice(text, source)`), the exhausted-retries notice, the no-cold-turn message, the request-input-limit refusal. Each hook falls back to `defaultTurnText`. |
 | `isProviderCheckpoint` | Marks a provider-native compaction item: requests start from the newest one and local compaction will not summarize it. Without it only `summary` items with `replaces` cut the request prefix. |
 | `runNested` | Host assigns child identity and lifetime, runs the same loop, and returns its result. The host routes child interactions. |
 | Event acceptance | Every emitted receipt is acknowledged only after the host durably accepts its event. |
@@ -73,9 +73,7 @@ subscription callbacks; without them, actual provider charges are retained and
 unknown rates stay unpriced. No provider catalog or host settings are loaded.
 
 `TurnDeps.compaction` also takes optional hooks (`DirectCompactionHooks`):
-`estimator` (a `ContextEstimator`; default `defaultContextEstimator`, ceil(bytes/4)
-of the request JSON) drives the triggers, admission check, hot-tail cut and the
-estimates in compaction events; `prompts` (`CompactionPrompts`; default
+`prompts` (`CompactionPrompts`; default
 `defaultCompactionPrompts`) supplies the summary requests and checkpoint wrapper;
 `isHostMessage` marks host-written user messages that local compaction may
 summarize instead of protecting verbatim; `receiptArguments` previews a call's
@@ -83,24 +81,29 @@ arguments in its tool receipt line.
 
 ### Context window: capacity versus the host's assumption
 
-Automatic maintenance compares the last completed main request's positive input usage
-with the soft trigger, falling back to the rendered estimate only without a measurement.
-Hosts can carry that measurement across turns in `TurnSpec.compactionState.lastInput`
-for the same provider/model and history; clear it after replacement or rotation. The full
-estimate still guards hard admission (new inputs and parallel tool batches can grow without
-a per-round bound). A provider context overflow before output can force one automatic
-compaction and a budgeted retry from accepted history. Local recovery summarizes cold
-chunks, not the rejected live prefix. Disabled compaction never repairs automatically.
+The core never estimates tokens. Automatic maintenance compares the soft trigger with the
+provider-reported input of the last completed main request; without one, nothing is
+scheduled. Hosts can carry that measurement across turns in
+`TurnSpec.compactionState.lastInput` for the same provider/model and history; clear it
+after replacement or rotation. After a compaction, or a blocked or failed attempt, the next
+one waits until reported input grows by a tenth.
+
+A request is never refused for its size before dispatch. A provider context overflow before
+output (`ModelError.kind: 'context_overflow'`) forces one compaction and one resend of that
+request, outside the network recovery budget. Adapters must classify overflow for this to
+work. Local recovery summarizes the cold history as text rather than the rejected prefix,
+and halves any piece the provider refuses, down to parts of a single item; image data is
+replaced by a marker. Disabled compaction never repairs automatically.
 
 Real capacity comes from `TurnDeps.compaction.contextWindow` or, failing that,
 `Model.catalogContextWindow`; when known, it sizes the compaction trigger, the
-hard input limit and request admission. `Model.contextWindow` is required and
+headroom left for output and growth. `Model.contextWindow` is required and
 host-supplied: catalog capacity when known, otherwise the host's own assumption.
 For a model without known capacity, the engine uses `Model.contextWindow` only to
 schedule automatic compaction at `contextWindow × compactThreshold` (or earlier, if
 `compactThresholdTokens` or `maxRequestInputTokens` trigger sooner). It is never a
-capacity or admission limit: a request above it is still admitted unless the host
-set `maxRequestInputTokens`. Manual compaction ignores it. The core has no default
+capacity limit. `maxRequestInputTokens` refuses the next request once reported input has
+passed it. Manual compaction ignores it. The core has no default
 window of its own; the number is the host's policy, and automatic compaction
 rejects a non-positive or non-integer value when it would use it.
 
@@ -134,8 +137,6 @@ supplies it through the seams above.
 - Notice items no longer get a `[Mode Notice] ` prefix; add one with `text.notice`.
   Failure texts no longer mention slash commands or settings keys; restore yours
   with the other `text` hooks.
-- The context estimate is now bytes/4 of the portable request JSON. To keep a
-  different estimate (for example your own request shape) supply `compaction.estimator`.
 - Local compaction protects every user message unless `compaction.isHostMessage`
   says the host wrote it; the built-in background-notice prefixes are gone.
 - OpenAI `compaction` items no longer cut the request prefix by provider name;
@@ -207,6 +208,14 @@ because there is no draft to settle.
 `TurnSpec.compactionState.lastInput` for hosts that retain the measurement across
 turns. Estimated input still protects hard limits. A provider context overflow
 before output can trigger one compaction and retry without repeating tools.
+
+0.4.0-alpha.0 removes the context estimator. Gone: `ContextEstimator`,
+`defaultContextEstimator`, `estimateDirectContext`, `TurnDeps.compaction.estimator`, the
+`compactionHardFit` and `compactionThresholdRequired` texts, the `before`/`after` fields of
+compaction events, `tokensAfter`, and the `rearmAt*` fields of `history_replaced` and
+`TurnCompactionState`. `RequestInputLimitDetail` is now `{ measured, limit }`, and
+`resolveModelContextPolicy` returns `inputBudget` and `growthReserve`. A summary request
+the provider refuses is split until it fits, so one long turn can be summarized.
 
 ## Distribution and verification
 
