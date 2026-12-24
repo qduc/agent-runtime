@@ -2,27 +2,17 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Item, ItemId, Model, ModelRef, ModelRequest, ProviderOpaqueItem, Usage } from '../model/index.js';
-import { ModelFailure } from '../model/failure.js';
-import { turnText, type TurnText } from './host-text.js';
 import { resolveModelContextPolicy } from './agent-runtime/model-context-policy.js';
 import { defaultCompactionPrompts, type CompactionPrompts } from './prompts/context-compaction.js';
 import { hasCompleteDirectToolPairs } from './recovery-history.js';
 import { selfContained } from './recovery-continuity.js';
 import { toolReceipts } from './compaction-receipts.js';
-import {
-  defaultContextEstimator,
-  estimateDirectContext,
-  type ContextEstimator,
-  type DirectContextEstimate,
-} from './context-estimate.js';
+import { toModelError } from './turn-model-errors.js';
 
-export { estimateDirectContext, type DirectContextEstimate };
-export type { CompactionPrompts, ContextEstimator };
+export type { CompactionPrompts };
 
 /** Host behaviour for compaction that is not serializable settings. Every hook is optional. */
 export type DirectCompactionHooks = {
-  /** Token estimates for triggers, admission and the hot-tail cut; defaults to bytes/4 of the request JSON. */
-  readonly estimator?: ContextEstimator;
   /** Summary prompts and the checkpoint wrapper; defaults to `defaultCompactionPrompts`. */
   readonly prompts?: CompactionPrompts;
   /**
@@ -41,12 +31,11 @@ export type DirectCompactionSettings = {
   readonly compactThresholdTokens: number | null;
 };
 /** A real compaction attempt, not a physical-dispatch or history-acceptance claim.
- * Estimates describe the frozen compaction input, not measured provider usage. */
+ * `lastCompletedInputTokens` is the provider's count; absent when no request has reported one. */
 export type DirectCompactionStart = {
   readonly trigger: 'manual' | 'automatic';
   readonly model: ModelRef;
   readonly strategy?: 'native' | 'local';
-  readonly before: DirectContextEstimate;
   readonly contextWindow?: number;
   readonly maxRequestInputTokens?: number | null;
   readonly lastCompletedInputTokens?: number;
@@ -73,10 +62,8 @@ export type DirectCompactionInput = DirectCompactionHooks & {
   readonly assumedContextWindow: number;
   readonly maxRequestInputTokens?: number | null;
   readonly lastCompletedInputTokens?: number;
-  readonly rearmAtEstimatedTokens?: number;
-  readonly rearmAtRenderedTokens?: number;
-  /** A session-wide hold after a blocked or failed automatic attempt; replaces the checkpoint rearm while set. */
-  readonly blockedRearmAtEstimatedTokens?: number;
+  /** Automatic compaction waits until the provider reports at least this much input. */
+  readonly holdUntilInputTokens?: number;
   /** Host-recorded receipt previews from the last accepted local checkpoint. */
   readonly checkpointReceipts?: readonly string[];
   readonly manual?: boolean;
@@ -84,7 +71,6 @@ export type DirectCompactionInput = DirectCompactionHooks & {
   readonly providerOverflow?: boolean;
   /** A provider-native compaction checkpoint, which local compaction cannot summarize. */
   readonly isProviderCheckpoint?: (item: ProviderOpaqueItem) => boolean;
-  readonly text?: TurnText;
   /** Await acceptance before attempting compaction. Automatic no-op scheduling
    * emits nothing; manual evaluation starts even if its plan is then blocked. */
   readonly onStarted?: (evidence: DirectCompactionStart) => Promise<void>;
@@ -92,35 +78,27 @@ export type DirectCompactionInput = DirectCompactionHooks & {
   readonly onSummaryUsage?: (usage: Usage, requestOrdinal: number) => void;
 };
 export type DirectCompactionResult =
-  | { readonly kind: 'not_needed'; readonly estimate: DirectContextEstimate }
-  | { readonly kind: 'deferred'; readonly reason: 'hysteresis'; readonly estimate: DirectContextEstimate }
+  | { readonly kind: 'not_needed' }
+  | { readonly kind: 'deferred'; readonly reason: 'hysteresis' }
   | {
       readonly kind: 'blocked';
       readonly reason:
         | 'disabled'
-        | 'unknown_threshold'
         | 'native_unavailable'
         | 'unsettled_tools'
         | 'no_complete_cold_turn'
-        | 'single_turn_too_large'
         | 'opaque_context'
         | 'summary_input_too_large'
-        | 'non_reducing'
-        | 'result_still_too_large';
-      readonly estimate: DirectContextEstimate;
+        | 'non_reducing';
       readonly usage?: readonly Usage[];
-      /** Where automatic compaction rearms after this block. */
-      readonly rearmAtEstimatedTokens?: number;
     }
   | {
       readonly kind: 'compacted';
       readonly strategy: 'native' | 'local';
       readonly history: readonly Item[];
       readonly replaces: readonly ItemId[];
-      readonly before: DirectContextEstimate;
-      readonly estimate: DirectContextEstimate;
-      readonly rearmAtEstimatedTokens?: number;
-      readonly rearmAtRenderedTokens?: number;
+      /** Provider-reported input of the last request on the replaced history. */
+      readonly measuredInputTokens?: number;
       readonly usage: readonly Usage[];
       readonly checkpointReceipts: readonly string[];
       readonly disableChaining: true;
@@ -136,7 +114,6 @@ export type DirectCompactionResult =
 export async function compactDirectHistory(input: DirectCompactionInput): Promise<DirectCompactionResult> {
   input.signal.throwIfAborted();
   validateSettings(input);
-  const estimate = estimateDirectContext(input.request, input.contextWindow, input.estimator);
   // Selection is source-backed capability/configuration, not proof of dispatch.
   // Explicit native unavailability has no selected available strategy.
   const strategy =
@@ -150,7 +127,6 @@ export async function compactDirectHistory(input: DirectCompactionInput): Promis
       trigger: input.manual ? 'manual' : 'automatic',
       model: input.request.model,
       ...(strategy !== undefined ? { strategy } : {}),
-      before: estimate,
       ...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
       ...(input.maxRequestInputTokens !== undefined ? { maxRequestInputTokens: input.maxRequestInputTokens } : {}),
       ...(input.lastCompletedInputTokens !== undefined
@@ -162,7 +138,7 @@ export async function compactDirectHistory(input: DirectCompactionInput): Promis
     input.signal.throwIfAborted();
   }
   // The setting schedules automatic maintenance; an explicit compact command is independent (source compactContext).
-  if (!input.manual && !input.settings.enabled) return { kind: 'blocked', reason: 'disabled', estimate };
+  if (!input.manual && !input.settings.enabled) return { kind: 'blocked', reason: 'disabled' };
   const policy = resolveModelContextPolicy({
     contextWindow: input.contextWindow,
     maxOutputTokens: input.request.maxOutputTokens,
@@ -170,10 +146,7 @@ export async function compactDirectHistory(input: DirectCompactionInput): Promis
     ratio: input.settings.compactThreshold,
     rawTrigger: input.manual ? undefined : input.settings.compactThresholdTokens,
   });
-  // Manual compaction passes no raw trigger, so local compaction refuses a model it cannot size.
-  if (input.manual && strategy === 'local' && policy.softTrigger === undefined)
-    throw new Error(turnText(input.text, 'compactionThresholdRequired')());
-  if (!hasCompleteDirectToolPairs(input.request.input)) return { kind: 'blocked', reason: 'unsettled_tools', estimate };
+  if (!hasCompleteDirectToolPairs(input.request.input)) return { kind: 'blocked', reason: 'unsettled_tools' };
   // The assumption schedules maintenance only; it must never become a hard admission limit.
   const softTrigger =
     input.manual || input.contextWindow !== undefined
@@ -182,27 +155,14 @@ export async function compactDirectHistory(input: DirectCompactionInput): Promis
           policy.softTrigger ?? Infinity,
           Math.floor(input.assumedContextWindow * input.settings.compactThreshold),
         );
-  // Output and growth headroom are already reserved by the policy. An approximate history size
-  // must not override a real measurement for routine maintenance. Zero can mean missing usage.
-  const measured = maintenanceTokens(input.lastCompletedInputTokens, estimate);
-  const needsRoom = input.providerOverflow ||
-    (policy.hardInputLimit !== undefined && estimate.renderedInputTokens > policy.hardInputLimit);
-  if (!input.manual && !needsRoom && softTrigger !== undefined && measured < softTrigger)
-    return { kind: 'not_needed', estimate };
-  const hold = input.blockedRearmAtEstimatedTokens;
-  const checkpointHold =
-    input.rearmAtEstimatedTokens !== undefined &&
-    measured < input.rearmAtEstimatedTokens &&
-    (softTrigger === undefined || estimate.renderedInputTokens < softTrigger);
-  if (
-    !input.manual &&
-    !needsRoom &&
-    ((input.rearmAtRenderedTokens !== undefined && estimate.renderedInputTokens < input.rearmAtRenderedTokens) ||
-      (hold !== undefined ? measured < hold : checkpointHold))
-  )
-    return { kind: 'deferred', reason: 'hysteresis', estimate };
-  const step = softTrigger === undefined ? undefined : Math.max(1_000, Math.ceil(softTrigger * 0.1));
-  const rearmed = step === undefined ? {} : { rearmAtEstimatedTokens: measured + step };
+  // Only the provider's own count schedules maintenance. Without one the request is simply sent; a provider
+  // that finds it too large says so, and that overflow forces a compaction.
+  const measured = measuredTokens(input.lastCompletedInputTokens);
+  if (!input.manual && !input.providerOverflow) {
+    if (measured === undefined || softTrigger === undefined || measured < softTrigger) return { kind: 'not_needed' };
+    if (input.holdUntilInputTokens !== undefined && measured < input.holdUntilInputTokens)
+      return { kind: 'deferred', reason: 'hysteresis' };
+  }
   const started = async (): Promise<void> => {
     if (!input.manual) await start();
     input.signal.throwIfAborted();
@@ -211,142 +171,63 @@ export async function compactDirectHistory(input: DirectCompactionInput): Promis
   // An explicit native choice never silently substitutes local summarization.
   if (useNative || input.settings.mode === 'native') await started();
   if (input.settings.mode === 'native' && !input.model.compact)
-    return { kind: 'blocked', reason: 'native_unavailable', estimate };
+    return { kind: 'blocked', reason: 'native_unavailable' };
   const operation = useNative
     ? {
         history: await input.model.compact!(selfContained(input.request), input.signal),
         usage: [] as Usage[],
         checkpointReceipts: input.checkpointReceipts ?? [],
       }
-    : await compactLocally(input, localUsableTokens(input, policy), estimate, started, rearmed);
+    : await compactLocally(input, started);
   input.signal.throwIfAborted();
   if ('kind' in operation) return operation;
-  const after = estimateDirectContext({ ...input.request, input: operation.history }, input.contextWindow, input.estimator);
   if (
     !operation.history.length ||
     isDeepStrictEqual(operation.history, input.request.input) ||
-    after.renderedInputTokens >= estimate.renderedInputTokens
+    // A local summary can be longer than what it replaces. A provider's own checkpoint is opaque, so trust it.
+    (!useNative && jsonLength(operation.history) >= jsonLength(input.request.input))
   ) {
-    return { kind: 'blocked', reason: 'non_reducing', estimate, usage: operation.usage, ...rearmed };
+    return { kind: 'blocked', reason: 'non_reducing', usage: operation.usage };
   }
   if (!hasCompleteDirectToolPairs(operation.history))
     throw new Error('Compaction returned orphaned tool calls/results');
-  if (policy.hardInputLimit !== undefined && after.renderedInputTokens > policy.hardInputLimit) {
-    return { kind: 'blocked', reason: 'result_still_too_large', estimate, usage: operation.usage, ...rearmed };
-  }
   const retained = new Set(operation.history.map((item) => item.id));
   return {
     kind: 'compacted',
     strategy: useNative ? 'native' : 'local',
     history: operation.history,
     replaces: input.request.input.filter((item) => !retained.has(item.id)).map((item) => item.id),
-    before: estimate,
-    estimate: after,
-    ...(softTrigger === undefined
-      ? {}
-      : {
-          rearmAtEstimatedTokens:
-            Math.max(after.renderedInputTokens, input.lastCompletedInputTokens ?? 0) +
-            Math.max(1_000, Math.ceil(softTrigger * 0.1)),
-        }),
-    ...(!input.manual && softTrigger !== undefined && after.renderedInputTokens >= Math.floor(softTrigger * 0.9)
-      ? { rearmAtRenderedTokens: after.renderedInputTokens + Math.max(1_000, Math.ceil(softTrigger * 0.1)) }
-      : {}),
+    ...(measured === undefined ? {} : { measuredInputTokens: measured }),
     usage: operation.usage,
     checkpointReceipts: operation.checkpointReceipts,
     disableChaining: true,
   };
 }
 
-/** Keep the trigger and post-failure hold in the same units. Zero often means usage was absent. */
-export function maintenanceTokens(reported: number | undefined, estimate: DirectContextEstimate): number {
-  return reported !== undefined && Number.isSafeInteger(reported) && reported > 0
-    ? reported
-    : estimate.renderedInputTokens;
+/** A provider-reported count, or nothing. Zero often means usage was absent. */
+export function measuredTokens(reported: number | undefined): number | undefined {
+  return reported !== undefined && Number.isSafeInteger(reported) && reported > 0 ? reported : undefined;
 }
 
-/** Hard admission is independent of automatic compaction being enabled or eligible.
- * Call with the full prepared envelope, before continuity slices it to a delta. */
-export function enforceDirectInputLimit(
-  request: ModelRequest,
-  input: {
-    readonly maxRequestInputTokens?: number | null;
-    readonly contextWindow?: number;
-    readonly estimator?: ContextEstimator;
-    readonly text?: TurnText;
-  },
-): void {
-  const policy = resolveModelContextPolicy({
-    contextWindow: input.contextWindow,
-    maxOutputTokens: request.maxOutputTokens,
-    inputLimit: input.maxRequestInputTokens,
-  });
-  if (policy.hardInputLimit === undefined) return;
-  const estimated = estimateDirectContext(request, input.contextWindow, input.estimator).renderedInputTokens;
-  if (estimated <= policy.hardInputLimit) return;
-  // The `request_input_limit: ` prefix carries the refusal's code to clients.
-  const text = turnText(input.text, 'requestInputLimit')(
-    policy.limitSource === 'model_capacity'
-      ? {
-          limitSource: 'model_capacity',
-          inputBudget: policy.hardInputLimit,
-          outputReserve: policy.outputReserve,
-          estimationReserve: policy.estimationReserve,
-          capacity: policy.capacity,
-        }
-      : { limitSource: 'explicit_input_ceiling', estimated, limit: policy.hardInputLimit },
-  );
-  throw new ModelFailure({ kind: 'context_overflow', retryable: false, message: `request_input_limit: ${text}` });
-}
+/** Relative size only: compared with another length, never converted to tokens. */
+const jsonLength = (value: unknown): number => JSON.stringify(value).length;
 
 type LocalOperation =
   | { history: readonly Item[]; usage: readonly Usage[]; checkpointReceipts: readonly string[] }
   | Extract<DirectCompactionResult, { kind: 'blocked' }>;
 
-/**
- * Local planning budget: the input ceiling, else a planning scale from the window, configured caps or trigger,
- * less what the instructions and tools take in every request.
- */
-function localUsableTokens(input: DirectCompactionInput, policy: ReturnType<typeof resolveModelContextPolicy>): number {
-  const window =
-    input.contextWindow ??
-    input.maxRequestInputTokens ??
-    input.settings.compactThresholdTokens ??
-    policy.softTrigger ??
-    Infinity;
-  const fixed = estimateDirectContext({ ...input.request, input: [] }, input.contextWindow, input.estimator)
-    .renderedInputTokens;
-  return (policy.hardInputLimit ?? window) - fixed;
-}
-
-/** A history that cannot fit or has no complete cold turn is refused before the attempt is announced. */
-async function compactLocally(
-  input: DirectCompactionInput,
-  usable: number,
-  estimate: DirectContextEstimate,
-  started: () => Promise<void>,
-  rearmed: { readonly rearmAtEstimatedTokens?: number },
-): Promise<LocalOperation> {
-  if (usable <= 0) {
-    // With no room at all, the history's own eligibility names the reason (often no complete cold turn).
-    const eligibility = planTail(input, Infinity);
-    return {
-      kind: 'blocked',
-      reason: typeof eligibility === 'string' ? eligibility : 'single_turn_too_large',
-      estimate,
-    };
-  }
-  const plan = planTail(input, usable);
+/** A history with no complete cold turn is refused before the attempt is announced. */
+async function compactLocally(input: DirectCompactionInput, started: () => Promise<void>): Promise<LocalOperation> {
+  const plan = planTail(input);
   const prompts = input.prompts ?? defaultCompactionPrompts;
-  if (plan === 'no_complete_cold_turn') return { kind: 'blocked', reason: plan, estimate, ...rearmed };
+  if (plan === 'no_complete_cold_turn') return { kind: 'blocked', reason: plan };
   await started();
-  if (typeof plan === 'string') return { kind: 'blocked', reason: plan, estimate, ...rearmed };
   if (plan.cold.some((item) => item.type === 'provider_opaque' && input.isProviderCheckpoint?.(item))) {
-    return { kind: 'blocked', reason: 'opaque_context', estimate, ...rearmed };
+    return { kind: 'blocked', reason: 'opaque_context' };
   }
   const summaryOutputCap = Math.max(
     256,
-    Math.min(32_000, input.request.maxOutputTokens ?? 32_000, Math.floor(usable * 0.1)),
+    Math.min(32_000, input.request.maxOutputTokens ?? 32_000, Math.floor((input.contextWindow ?? Infinity) * 0.1)),
   );
   const liveRequest = selfContained({
     ...input.request,
@@ -354,47 +235,51 @@ async function compactLocally(
     input: [...input.request.input, summaryMessage(prompts.request)],
     maxOutputTokens: summaryOutputCap,
   });
-  const summaryInputLimit = Math.min(
-    input.maxRequestInputTokens ?? Infinity,
-    input.contextWindow === undefined
-      ? Infinity
-      : input.contextWindow - summaryOutputCap - Math.ceil(input.contextWindow * 0.1),
-  );
   let summaryText = '';
   const usage: Usage[] = [];
-  const onUsage = (record: Usage, ordinal: number): void => {
-    usage.push(record);
-    input.onSummaryUsage?.(record, ordinal);
+  let ordinal = 0;
+  const summarize = (request: ModelRequest): Promise<string> => {
+    input.signal.throwIfAborted();
+    ordinal += 1;
+    return generateSummary(input.model, request, input.signal, (record) => {
+      usage.push(record);
+      input.onSummaryUsage?.(record, ordinal);
+    });
   };
-  if (
-    !input.providerOverflow &&
-    Number.isFinite(summaryInputLimit) &&
-    estimateDirectContext(liveRequest, input.contextWindow, input.estimator).renderedInputTokens <= summaryInputLimit
-  ) {
-    summaryText = await generateSummary(input.model, liveRequest, input.signal, (record) => onUsage(record, 1));
-  } else {
-    // Like the existing compactor, fall back to bounded cold-turn chunks when
-    // the frozen live prefix cannot fit. Never silently drop a large chunk.
-    const chunks = chunkColdHistory(plan.cold, Math.max(256, Math.floor(usable * 0.4 * 4)));
-    for (const [index, chunk] of chunks.entries()) {
-      input.signal.throwIfAborted();
-      const summaryRequest = selfContained({
-        ...input.request,
-        instructions: prompts.instructions,
-        tools: [],
-        toolChoice: 'none',
-        input: [summaryMessage(prompts.buildInput(summaryText || null, JSON.stringify(chunk)))],
-        maxOutputTokens: summaryOutputCap,
-      });
-      if (
-        estimateDirectContext(summaryRequest, input.contextWindow, input.estimator).renderedInputTokens >
-        summaryInputLimit
-      ) {
-        return { kind: 'blocked', reason: 'summary_input_too_large', estimate, usage, ...rearmed };
+  // The live prefix reuses the provider's cache. A prefix the provider just refused, or refuses now, is replaced
+  // by the cold history as text, split in half each time the provider says a piece is still too large.
+  const live = input.providerOverflow ? undefined : await unlessOverflow(summarize(liveRequest));
+  if (live !== undefined) summaryText = live;
+  else {
+    const pending: (readonly string[])[] = [
+      plan.cold.map((item) => stringifyWithoutImages(item)),
+    ];
+    let refusedLength = Infinity;
+    while (pending.length) {
+      const piece = pending.shift()!;
+      const text = `[${piece.join(',')}]`;
+      if (text.length < refusedLength) {
+        const next = await unlessOverflow(
+          summarize(
+            selfContained({
+              ...input.request,
+              instructions: prompts.instructions,
+              tools: [],
+              toolChoice: 'none',
+              input: [summaryMessage(prompts.buildInput(summaryText || null, text))],
+              maxOutputTokens: summaryOutputCap,
+            }),
+          ),
+        );
+        if (next !== undefined) {
+          summaryText = next;
+          continue;
+        }
+        refusedLength = text.length;
       }
-      summaryText = await generateSummary(input.model, summaryRequest, input.signal, (record) =>
-        onUsage(record, index + 1),
-      );
+      const halves = halve(piece);
+      if (!halves) return { kind: 'blocked', reason: 'summary_input_too_large', usage };
+      pending.unshift(...halves);
     }
   }
   input.signal.throwIfAborted();
@@ -416,13 +301,14 @@ async function compactLocally(
   return { history: [checkpoint, ...plan.hot], usage, checkpointReceipts };
 }
 
+/** The hot tail's share of the history's own length. */
+const HOT_TAIL_SHARE = 0.1;
+
 /** Protect genuine user items verbatim; prefer the newest two user turns, then settled tool rounds. */
 function planTail(
   input: DirectCompactionInput,
-  usable: number,
-): { cold: readonly Item[]; hot: readonly Item[] } | 'no_complete_cold_turn' | 'single_turn_too_large' {
+): { cold: readonly Item[]; hot: readonly Item[] } | 'no_complete_cold_turn' {
   const history = input.request.input;
-  const estimator = input.estimator ?? defaultContextEstimator;
   // Host-written messages are task data, not a new human turn; protecting them would fill the hot-tail
   // budget and keep only the newest tool round.
   const protectedUser = (item: Item): boolean => item.type === 'user_message' && !input.isHostMessage?.(item);
@@ -444,19 +330,18 @@ function planTail(
     ...history.slice(0, cut).filter(protectedUser),
     ...history.slice(cut),
   ];
-  const tokensAt = (cut: number): number => estimator.historyTokens(hotAt(cut));
+  // Images would dominate a text length without being large to the model.
+  const lengths = history.map((item) => stringifyWithoutImages(item).length);
+  const lengthAt = (cut: number): number =>
+    history.reduce((sum, item, index) => (index >= cut || protectedUser(item) ? sum + lengths[index]! : sum), 0);
+  const budget = lengthAt(0) * HOT_TAIL_SHARE;
   const preferred = users.length >= 3 ? users[users.length - 2]! : 0;
   const candidates = rounds.slice(0, -1);
-  const budget = Math.min(16_000, Math.max(1_000, Math.floor(usable * 0.25)), usable);
-  let cut =
-    preferred > 0 && tokensAt(preferred) <= budget
+  const cut =
+    preferred > 0 && lengthAt(preferred) <= budget
       ? preferred
-      : candidates.find((index) => tokensAt(index) <= budget) ?? 0;
-  if (!cut) {
-    const latest = Math.max(preferred, candidates.at(-1) ?? 0);
-    if (latest > 0 && tokensAt(latest) <= usable) cut = latest;
-  }
-  if (!cut) return preferred > 0 ? 'single_turn_too_large' : 'no_complete_cold_turn';
+      : candidates.find((index) => lengthAt(index) <= budget) ?? Math.max(preferred, candidates.at(-1) ?? 0);
+  if (!cut) return 'no_complete_cold_turn';
   return { cold: history.slice(0, cut), hot: hotAt(cut) };
 }
 
@@ -499,23 +384,45 @@ function summaryMessage(text: string): Item {
   return { type: 'user_message', id: `compact_request_${randomUUID()}` as ItemId, content: [{ type: 'text', text }] };
 }
 
-function chunkColdHistory(history: readonly Item[], maxCharacters: number): readonly (readonly Item[])[] {
-  const turns: Item[][] = [];
-  for (const item of history) {
-    if (!turns.length || item.type === 'user_message') turns.push([]);
-    turns[turns.length - 1]!.push(item);
+/** The summary, or undefined when the provider says the request is too large. */
+async function unlessOverflow(summary: Promise<string>): Promise<string | undefined> {
+  try {
+    return await summary;
+  } catch (error) {
+    if (toModelError(error).kind === 'context_overflow') return undefined;
+    throw error;
   }
-  const chunks: Item[][] = [];
-  let chunk: Item[] = [];
-  for (const turn of turns) {
-    if (chunk.length && JSON.stringify([...chunk, ...turn]).length > maxCharacters) {
-      chunks.push(chunk);
-      chunk = [];
-    }
-    chunk.push(...turn);
+}
+
+/** Image data as summary text would be large and unreadable; a marker says it was there. */
+function stringifyWithoutImages(item: Item): string {
+  return JSON.stringify(item, (_key, field: unknown) => {
+    if (!field || typeof field !== 'object') return field;
+    const { data, mediaType } = field as { data?: unknown; mediaType?: unknown };
+    return typeof data === 'string' && typeof mediaType === 'string' && mediaType.startsWith('image/')
+      ? { ...field, data: '[image data omitted]' }
+      : field;
+  });
+}
+
+/** A piece this short that the provider still refuses is not refused for its length. */
+const SMALLEST_PIECE = 2_000;
+
+/** Split at the item nearest half the length, or inside a lone item. Undefined when too small to split. */
+function halve(piece: readonly string[]): [readonly string[], readonly string[]] | undefined {
+  const total = piece.reduce((sum, item) => sum + item.length, 0);
+  if (total < SMALLEST_PIECE) return undefined;
+  if (piece.length > 1) {
+    let index = 0;
+    for (let length = 0; index < piece.length - 1 && (index === 0 || length < total / 2); index += 1)
+      length += piece[index]!.length;
+    return [piece.slice(0, index), piece.slice(index)];
   }
-  if (chunk.length) chunks.push(chunk);
-  return chunks;
+  const item = piece[0]!;
+  let middle = Math.floor(item.length / 2);
+  // Never cut a surrogate pair.
+  if (/[\uD800-\uDBFF]/.test(item[middle - 1]!)) middle += 1;
+  return [[`${item.slice(0, middle)} [item continues]`], [`[item continued] ${item.slice(middle)}`]];
 }
 
 function validateSettings(input: DirectCompactionInput): void {

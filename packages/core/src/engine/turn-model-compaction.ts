@@ -3,18 +3,18 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { Item, ItemId, Model, ModelError, ModelEvent, ModelRequest, Usage } from '../model/index.js';
 import type { DirectCompactionResult, DirectCompactionRequest } from './recovery-compaction.js';
-import { compactDirectHistory, maintenanceTokens } from './recovery-compaction.js';
+import { compactDirectHistory, measuredTokens } from './recovery-compaction.js';
 import { resolveModelContextPolicy } from './agent-runtime/model-context-policy.js';
-import { estimateDirectContext } from './context-estimate.js';
 import type { TurnCompactionEvent, TurnDeps, TurnSpec } from './types.js';
 import { NativeBudgetExhausted, serviceTierForRequest, type TurnBudgetControl } from './turn-budget.js';
+import { ModelFailure } from '../model/failure.js';
 import { recoveryDelay } from './recovery.js';
 import { TurnEvents, cancelled } from './turn-events.js';
 import { turnText, type TurnNoticeSource } from './host-text.js';
 
 type Done = Extract<ModelEvent, { type: 'done' }>;
 export class CompactionWrapUp extends Error {}
-/** Blocked automatic outcomes reported through `TurnDeps.warn`; hard-fit refusals fail the turn instead. */
+/** Blocked automatic outcomes reported through `TurnDeps.warn`. */
 const LOGGED_BLOCKS: ReadonlySet<string> = new Set([
   'no_complete_cold_turn',
   'opaque_context',
@@ -22,12 +22,13 @@ const LOGGED_BLOCKS: ReadonlySet<string> = new Set([
   'non_reducing',
 ]);
 
-class CompactionHardFit extends Error {}
 export type CompactionAttemptResult = DirectCompactionResult | { readonly kind: 'unavailable' | 'wrap_up' | 'failed' };
 
 /** Owns private summary work and accepts only a durable history replacement. */
 export class TurnCompaction<AppCtx = unknown> {
   #state: TurnSpec['compactionState'];
+  readonly #hold: { rearmAt?: number };
+  #unmeasuredCompaction = false;
   #lastInputTokens: number | undefined;
   #noticeOrdinal = 0;
   /** A run is told once that local compaction cannot shorten its history yet. */
@@ -47,6 +48,7 @@ export class TurnCompaction<AppCtx = unknown> {
     readonly acceptedReplacement: () => void,
   ) {
     this.#state = spec.compactionState;
+    this.#hold = deps.compactionHold ?? {};
     const last = this.#state?.lastInput;
     if (last && last.provider === spec.model.provider && last.model === spec.model.model && last.tokens > 0)
       this.#lastInputTokens = last.tokens;
@@ -70,17 +72,28 @@ export class TurnCompaction<AppCtx = unknown> {
     history.push(item);
   }
 
-  /** A reminder must never defer repair of a request hard admission would refuse. */
+  /** A reminder may defer compaction only while the last measured request left room for the next one. */
   canDefer(request: ModelRequest): boolean {
-    const contextWindow = this.deps.compaction?.contextWindow ?? this.deps.models.resolve(request.model).catalogContextWindow;
-    const { hardInputLimit } = resolveModelContextPolicy({
-      contextWindow,
+    const { inputBudget } = resolveModelContextPolicy({
+      contextWindow: this.deps.compaction?.contextWindow ?? this.deps.models.resolve(request.model).catalogContextWindow,
       maxOutputTokens: request.maxOutputTokens,
       inputLimit: this.deps.compaction?.maxRequestInputTokens,
     });
-    if (hardInputLimit === undefined) return false;
-    const estimate = estimateDirectContext(request, contextWindow, this.deps.compaction?.estimator);
-    return Math.max(estimate.renderedInputTokens, this.#lastInputTokens ?? 0) <= hardInputLimit;
+    const measured = measuredTokens(this.#lastInputTokens);
+    return inputBudget !== undefined && measured !== undefined && measured <= inputBudget;
+  }
+
+  /**
+   * The user's own cost ceiling, checked against the provider's count of the last request, after compaction had
+   * its chance. Model capacity is never checked here: only the provider knows whether a request fits.
+   */
+  enforceInputCeiling(): void {
+    const limit = this.deps.compaction?.maxRequestInputTokens;
+    const measured = measuredTokens(this.#lastInputTokens);
+    if (limit == null || measured === undefined || measured <= limit) return;
+    // The `request_input_limit: ` prefix carries the refusal's code to clients.
+    const text = turnText(this.deps.text, 'requestInputLimit')({ measured, limit });
+    throw new ModelFailure({ kind: 'context_overflow', retryable: false, message: `request_input_limit: ${text}` });
   }
 
   /** The turn ended: hand its last completed input tokens to the next turn's reminders. */
@@ -90,6 +103,18 @@ export class TurnCompaction<AppCtx = unknown> {
 
   recordInputTokens(inputTokens: number | undefined): void {
     this.#lastInputTokens = inputTokens;
+    // The first response after a compaction measures its result. A history that is still large must grow
+    // before compaction runs again, or every request would compact.
+    if (this.#unmeasuredCompaction && measuredTokens(inputTokens) !== undefined) {
+      this.#unmeasuredCompaction = false;
+      this.#holdOff();
+    }
+  }
+
+  /** Leave automatic compaction alone until measured input grows by a tenth. */
+  #holdOff(): void {
+    const measured = measuredTokens(this.#lastInputTokens);
+    if (measured !== undefined) this.#hold.rearmAt = measured + Math.max(1_000, Math.ceil(measured * 0.1));
   }
 
   async compact(
@@ -146,13 +171,10 @@ export class TurnCompaction<AppCtx = unknown> {
         signal: this.signal,
         ...this.#state,
         lastCompletedInputTokens: this.#lastInputTokens,
-        ...(this.deps.compactionHold?.rearmAt !== undefined
-          ? { blockedRearmAtEstimatedTokens: this.deps.compactionHold.rearmAt }
-          : {}),
+        ...(this.#hold.rearmAt === undefined ? {} : { holdUntilInputTokens: this.#hold.rearmAt }),
         ...(manual ? { manual: true } : {}),
         ...(mode === 'overflow' ? { providerOverflow: true } : {}),
         ...(this.deps.isProviderCheckpoint ? { isProviderCheckpoint: this.deps.isProviderCheckpoint } : {}),
-        ...(this.deps.text ? { text: this.deps.text } : {}),
         onStarted: async (evidence) => {
           const started = {
             compactionId: `compaction_${randomUUID()}`,
@@ -171,25 +193,17 @@ export class TurnCompaction<AppCtx = unknown> {
       if (result.kind !== 'compacted') {
         if (result.kind === 'blocked') {
           await failed({ kind: 'blocked', reason: result.reason });
-          // Fail the turn only when the history cannot fit at all; a summary that did not reduce
-          // leaves the request uncompacted.
-          if (!manual && (result.reason === 'single_turn_too_large' || result.reason === 'result_still_too_large'))
-            throw new CompactionHardFit(turnText(this.deps.text, 'compactionHardFit')(result.reason));
           if (!manual && result.reason === 'no_complete_cold_turn' && !this.#coldTurnNoticed) {
             this.#coldTurnNoticed = true;
             await this.#notice(history, turnText(this.deps.text, 'compactionNoColdTurn')(), 'compaction');
           }
-          if (!manual && result.rearmAtEstimatedTokens !== undefined && this.deps.compactionHold)
-            this.deps.compactionHold.rearmAt = result.rearmAtEstimatedTokens;
+          if (!manual && result.reason !== 'disabled' && result.reason !== 'unsettled_tools') this.#holdOff();
           if (!manual && LOGGED_BLOCKS.has(result.reason))
             this.deps.warn?.('Local context compaction blocked; continuing with uncompacted history', {
               provider: request.model.provider,
               model: request.model.model,
               reason: result.reason,
-              renderedInputTokens: result.estimate.renderedInputTokens,
-              ...(result.rearmAtEstimatedTokens !== undefined
-                ? { rearmAtEstimatedTokens: result.rearmAtEstimatedTokens }
-                : {}),
+              lastCompletedInputTokens: this.#lastInputTokens,
             });
         }
         return result;
@@ -200,22 +214,15 @@ export class TurnCompaction<AppCtx = unknown> {
         history: replacement,
         reason: 'compaction',
         ...(attempt ? { compactionId: attempt.compactionId } : {}),
-        ...(result.rearmAtEstimatedTokens === undefined
-          ? {}
-          : { rearmAtEstimatedTokens: result.rearmAtEstimatedTokens }),
-        ...(result.rearmAtRenderedTokens === undefined ? {} : { rearmAtRenderedTokens: result.rearmAtRenderedTokens }),
         checkpointReceipts: result.checkpointReceipts,
       });
       history.splice(0, history.length, ...replacement);
       this.#state = {
-        ...(result.rearmAtEstimatedTokens === undefined
-          ? {}
-          : { rearmAtEstimatedTokens: result.rearmAtEstimatedTokens }),
-        ...(result.rearmAtRenderedTokens === undefined ? {} : { rearmAtRenderedTokens: result.rearmAtRenderedTokens }),
         checkpointReceipts: result.checkpointReceipts,
       };
       this.#lastInputTokens = undefined;
-      if (this.deps.compactionHold) this.deps.compactionHold.rearmAt = undefined;
+      delete this.#hold.rearmAt;
+      this.#unmeasuredCompaction = true;
       this.acceptedReplacement();
       if (attempt?.accepted) {
         outcomeChosen = true;
@@ -223,11 +230,6 @@ export class TurnCompaction<AppCtx = unknown> {
           type: 'compaction_completed',
           compactionId: attempt.compactionId,
           strategy: result.strategy,
-          after: estimateDirectContext(
-            { ...request, input: replacement },
-            this.deps.compaction.contextWindow ?? model.catalogContextWindow,
-            this.deps.compaction.estimator,
-          ),
           durationMs: performance.now() - attempt.started,
           requests,
         });
@@ -245,22 +247,9 @@ export class TurnCompaction<AppCtx = unknown> {
       );
       if (error instanceof CompactionWrapUp) return { kind: 'wrap_up' };
       // A failed automatic attempt is logged, holds off further attempts and continues with the full context.
-      // Cancellation, budgets, a hard-fit refusal and a provider context overflow still end the turn.
-      if (
-        manual ||
-        this.signal.aborted ||
-        error instanceof NativeBudgetExhausted ||
-        error instanceof CompactionHardFit ||
-        toModelError(error).kind === 'context_overflow'
-      )
-        throw error;
-      if (this.deps.compactionHold) {
-        const contextWindow = this.deps.compaction.contextWindow ?? model.catalogContextWindow;
-        const ceiling = this.deps.compaction.maxRequestInputTokens ?? contextWindow ?? 64_000;
-        const estimate = estimateDirectContext(request, contextWindow, this.deps.compaction.estimator);
-        this.deps.compactionHold.rearmAt =
-          maintenanceTokens(this.#lastInputTokens, estimate) + Math.max(1_000, Math.ceil(ceiling * 0.1));
-      }
+      // Cancellation and budgets still end the turn.
+      if (manual || this.signal.aborted || error instanceof NativeBudgetExhausted) throw error;
+      this.#holdOff();
       this.deps.warn?.('Automatic local context compaction failed; continuing with uncompacted history', {
         provider: request.model.provider,
         model: request.model.model,

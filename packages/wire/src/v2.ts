@@ -111,6 +111,7 @@ export type AgentSessionRotationV2 = {
     readonly turnId: string;
   };
 };
+/** Sent only by producers that estimated context size; never measured usage. */
 export type AgentContextEstimateV2 = {
   readonly renderedInputTokens: number;
   readonly outputReserveTokens: number;
@@ -168,7 +169,7 @@ export type AgentCompactionStartV2 = {
   readonly compactionId: string;
   readonly trigger: 'manual' | 'automatic';
   readonly model: AgentModelV2;
-  readonly before: AgentContextEstimateV2;
+  readonly before?: AgentContextEstimateV2;
   readonly strategy?: 'native' | 'local';
   readonly contextWindow?: number;
   readonly maxRequestInputTokens?: number | null;
@@ -178,7 +179,7 @@ export type AgentCompactionCompleteV2 = {
   readonly turnId: string;
   readonly compactionId: string;
   readonly strategy: 'native' | 'local';
-  readonly after: AgentContextEstimateV2;
+  readonly after?: AgentContextEstimateV2;
   readonly durationMs: number;
   readonly requests: readonly AgentCompactionRequestV2[];
 };
@@ -622,12 +623,12 @@ function validateCompaction(type: unknown, payload: Record<string, unknown>): vo
   if (type === 'context_compaction_started') {
     exact(
       payload,
-      ['turnId', 'compactionId', 'trigger', 'model', 'before'],
-      ['strategy', 'contextWindow', 'maxRequestInputTokens', 'lastCompletedInputTokens'],
+      ['turnId', 'compactionId', 'trigger', 'model'],
+      ['before', 'strategy', 'contextWindow', 'maxRequestInputTokens', 'lastCompletedInputTokens'],
     );
     oneOf(payload.trigger, ['manual', 'automatic']);
     model(payload.model);
-    estimate(payload.before);
+    if ('before' in payload) estimate(payload.before);
     if ('strategy' in payload) oneOf(payload.strategy, ['native', 'local']);
     for (const key of ['contextWindow', 'lastCompletedInputTokens']) if (key in payload) number(payload[key]);
     if ('maxRequestInputTokens' in payload && payload.maxRequestInputTokens !== null)
@@ -635,13 +636,11 @@ function validateCompaction(type: unknown, payload: Record<string, unknown>): vo
     return;
   }
   const complete = type === 'context_compaction_completed';
-  exact(payload, [
-    'turnId',
-    'compactionId',
-    'durationMs',
-    'requests',
-    ...(complete ? ['strategy', 'after'] : ['failure']),
-  ]);
+  exact(
+    payload,
+    ['turnId', 'compactionId', 'durationMs', 'requests', complete ? 'strategy' : 'failure'],
+    complete ? ['after'] : [],
+  );
   number(payload.durationMs);
   if (!Array.isArray(payload.requests)) invalid();
   const requestIds = new Set<string>();
@@ -673,7 +672,7 @@ function validateCompaction(type: unknown, payload: Record<string, unknown>): vo
   }
   if (complete) {
     oneOf(payload.strategy, ['native', 'local']);
-    estimate(payload.after);
+    if ('after' in payload) estimate(payload.after);
     return;
   }
   const failure = record(payload.failure);

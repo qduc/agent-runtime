@@ -12,7 +12,6 @@ import {
 import { DirectContinuity, selfContained } from './recovery-continuity.js';
 import { hasCompleteDirectToolPairs } from './recovery-history.js';
 import { CompactionWrapUp, TurnCompaction } from './turn-model-compaction.js';
-import { enforceDirectInputLimit } from './recovery-compaction.js';
 import { turnText } from './host-text.js';
 import { NativeBudgetExhausted, serviceTierForRequest, type TurnBudgetControl } from './turn-budget.js';
 import { TurnEvents, cancelled } from './turn-events.js';
@@ -95,7 +94,7 @@ export class TurnModel<AppCtx = unknown> {
         if (error instanceof SteeringInterrupt) {
           // A recovery dispatch has already spent its reservation. The steered
           // continuation needs its own physical claim, not a reused ticket.
-          if ((retry || repairedOverflow) && !this.#recovery.budget.claimPhysicalAttempt())
+          if (retry && !this.#recovery.budget.claimPhysicalAttempt())
             throw new Error('Recovery budget exhausted before steered continuation.');
           continue;
         }
@@ -106,12 +105,12 @@ export class TurnModel<AppCtx = unknown> {
           !repairedOverflow && !this.#requestHasOutput && pairs && this.deps.compaction?.settings.enabled &&
           toModelError(error).kind === 'context_overflow'
         ) {
-          const budget = this.#recovery.budget;
-          budget.noteRetryableFailure();
-          if (!budget.describeAdmission({ automaticReplayRequired: true }).admitted) throw error;
+          // The provider answered, so this is not an outage: repair must not spend the network recovery budget.
+          // It is bounded by running once per request and by the summary, which only ever splits smaller.
+          this.#recovery.responseAccepted();
           const full = await this.#request(history, this.#step + 1);
           const result = await this.#compaction.compact(full.request, history, 'overflow');
-          if (result.kind !== 'compacted' || !budget.claimAutomaticReplay() || !budget.claimPhysicalAttempt()) throw error;
+          if (result.kind !== 'compacted') throw error;
           repairedOverflow = true;
           retry = undefined;
           continue;
@@ -161,8 +160,7 @@ export class TurnModel<AppCtx = unknown> {
         if (result.kind === 'compacted')
           return {
             kind: 'compacted',
-            tokensBefore: result.before.renderedInputTokens,
-            tokensAfter: result.estimate.renderedInputTokens,
+            ...(result.measuredInputTokens === undefined ? {} : { tokensBefore: result.measuredInputTokens }),
           };
         return { kind: 'blocked', reason: result.kind === 'blocked' ? result.reason : result.kind };
       } catch (error) {
@@ -245,14 +243,14 @@ export class TurnModel<AppCtx = unknown> {
       ...(this.#standardTier ? { useStandardServiceTier: true } : {}),
       ...(this.#downgraded ? { downgradeTransport: true } : {}),
     };
-    this.#admit(request);
+    this.#compaction.enforceInputCeiling();
     // Retry budget is live state, not part of the cloneable continuity envelope.
     const prepared = this.deps.continuity
       ? this.#continuity.prepare(request, this.deps.continuity.binding, this.#mainRequests === 0)
       : undefined;
     request = prepared?.request ?? selfContained(request);
     if (retry?.disableChaining) request = selfContained(request);
-    request = this.#withRecovery(request, retry?.dispatchClaimed || repairedOverflow);
+    request = this.#withRecovery(request, retry?.dispatchClaimed);
     this.tools.bindRequest(request, surface.tools);
     this.budget.dispatched(action === 'wrap_up');
     ++this.#mainRequests;
@@ -262,16 +260,6 @@ export class TurnModel<AppCtx = unknown> {
   /** The turn ended: hand its last completed input tokens to the next turn's reminders. */
   settleMilestones(): void {
     this.#compaction.settleMilestones();
-  }
-
-  #admit(request: ModelRequest): void {
-    enforceDirectInputLimit(request, {
-      maxRequestInputTokens: this.deps.compaction?.maxRequestInputTokens,
-      contextWindow:
-        this.deps.compaction?.contextWindow ?? this.deps.models.resolve(request.model).catalogContextWindow,
-      ...(this.deps.compaction?.estimator ? { estimator: this.deps.compaction.estimator } : {}),
-      ...(this.deps.text ? { text: this.deps.text } : {}),
-    });
   }
 
   async #request(
@@ -357,7 +345,6 @@ export class TurnModel<AppCtx = unknown> {
       tools: canonical.tools,
       ...(canonical.toolChoice ? { toolChoice: canonical.toolChoice } : {}),
     });
-    this.#admit(prepared);
     // During overflow repair each summary dispatch has its own physical cost. Never borrow
     // the subsequent main request's reservation or bypass the host's recovery clock.
     const recovering = this.#recovery.budget.startedAt !== undefined;
